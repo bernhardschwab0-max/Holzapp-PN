@@ -285,7 +285,8 @@ const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 
 const heute = () => new Date().toISOString().slice(0, 10);
 const eur = (n) => new Intl.NumberFormat("de-DE", { style: "currency", currency: "EUR" }).format(Number.isFinite(n) ? n : 0);
 const m3 = (n) => `${Number(n).toLocaleString("de-DE", { maximumFractionDigits: 2 })} m³`;
-const round2 = (n) => Math.round((n + Number.EPSILON) * 100) / 100;
+// "+ 0" macht aus einem negativen Null (-0) eine normale 0, sonst würde z. B. "-0 m³" angezeigt.
+const round2 = (n) => Math.round((n + Number.EPSILON) * 100) / 100 + 0;
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#039;" }[c]));
 function formatDatum(iso) {
   const d = new Date(iso + "T00:00:00");
@@ -314,8 +315,10 @@ function holzartLabel(l) {
   return `${laenge}${holzartWort(l.holzart)}`;
 }
 function gesamtMenge(holzartObj) {
-  return LAENGEN.reduce((s, l) => s + (holzartObj[l] || 0), 0) + (holzartObj.unsortiert || 0);
+  return round2(LAENGEN.reduce((s, l) => s + (holzartObj[l] || 0), 0) + (holzartObj.unsortiert || 0));
 }
+// Ein Bestand im Minus wird rot dargestellt (Klassen sind in dieser App fest vordefiniert).
+const minusRot = (n) => (n < 0 ? "text-[#a62f2f]" : "");
 // Wandelt alte Daten (vor der Längen-Aufteilung: state.hart / state.weich waren einfache Zahlen)
 // verlustfrei in das neue Format um - der alte Bestand landet in "unsortiert".
 function migriere(data) {
@@ -824,9 +827,30 @@ function holzEinlagern(menge, holzart, laenge) {
   render();
   speichern();
 }
+// Zuschneiden: z. B. 100 cm auf 50 cm kürzen - die Menge wird bei der langen Länge abgezogen und bei der
+// kurzen gleich wieder eingelagert (das Holz bleibt also im Bestand, nur die Länge ändert sich).
+function holzZuschneiden(menge, holzart, von, nach) {
+  const vonIdx = LAENGEN.indexOf(von), nachIdx = LAENGEN.indexOf(nach);
+  if (vonIdx < 0 || nachIdx < 0 || nachIdx >= vonIdx) return; // nur von lang nach kurz
+  const b = state.bestand[holzart];
+  b[von] = round2((b[von] || 0) - menge);
+  b[nach] = round2((b[nach] || 0) + menge);
+  dialog = null;
+  render();
+  speichern();
+}
+// Beim Zuschneiden muss die Ziel-Länge kürzer sein als die Ausgangs-Länge; die kürzeste Länge kann nicht
+// weiter gekürzt werden. Voreinstellung: 100 cm -> 50 cm.
+function zuschneidenNormalisieren() {
+  let von = LAENGEN.indexOf(dialog.vonLaenge);
+  if (von < 1) von = LAENGEN.length - 1;
+  dialog.vonLaenge = LAENGEN[von];
+  const nach = LAENGEN.indexOf(dialog.nachLaenge);
+  if (nach < 0 || nach >= von) dialog.nachLaenge = LAENGEN[von - 1];
+}
 function holzAbziehen(menge, holzart, laenge) {
   const aktuell = state.bestand[holzart][laenge] || 0;
-  state.bestand[holzart][laenge] = Math.max(0, round2(aktuell - menge));
+  state.bestand[holzart][laenge] = round2(aktuell - menge); // darf auch ins Minus gehen
   dialog = null;
   render();
   speichern();
@@ -844,12 +868,7 @@ function kundeLoeschen(id) {
   speichern();
 }
 async function lieferungHinzufuegen(kundeId, holzart, laenge, menge, preisProM3, lieferpreis, datum, notiz, uhrzeit, ganztaegig) {
-  const bestand = state.bestand[holzart][laenge] || 0;
-  if (menge > bestand) {
-    dialog.fehler = `Nicht genug ${holzartWort(holzart)} in ${laenge === "unsortiert" ? "Unsortiert" : laenge + "cm"} auf Lager (${m3(bestand)} verfügbar).`;
-    render();
-    return;
-  }
+  const bestand = state.bestand[holzart][laenge] || 0; // auch bei zu wenig Bestand erlaubt: der Bestand geht dann ins Minus
   const kunde = state.kunden.find((k) => k.id === kundeId);
   const holzpreis = round2(menge * preisProM3);
   const neueLieferung = {
@@ -890,18 +909,11 @@ async function lieferungAktualisieren(id, kundeId, holzart, laenge, menge, preis
   const l = state.lieferungen.find((x) => x.id === id);
   if (!l) return;
 
-  // Alte Menge erstmal gedanklich zurückbuchen, um zu prüfen ob die neue Menge passt
+  // Alte Menge zurückbuchen, die neue abziehen (auch wenn der Bestand dadurch ins Minus geht)
   const alteMenge = l.menge, alteHolzart = l.holzart, alteLaenge = l.laenge;
   state.bestand[alteHolzart][alteLaenge] = round2((state.bestand[alteHolzart][alteLaenge] || 0) + alteMenge);
 
   const verfuegbar = state.bestand[holzart][laenge] || 0;
-  if (menge > verfuegbar) {
-    // Rückgängig machen, da nicht genug Bestand für die neue Menge da ist
-    state.bestand[alteHolzart][alteLaenge] = round2(state.bestand[alteHolzart][alteLaenge] - alteMenge);
-    dialog.fehler = `Nicht genug ${holzartWort(holzart)} in ${laenge === "unsortiert" ? "Unsortiert" : laenge + "cm"} auf Lager (${m3(verfuegbar)} verfügbar).`;
-    render();
-    return;
-  }
   state.bestand[holzart][laenge] = round2(verfuegbar - menge);
 
   const holzpreis = round2(menge * preisProM3);
@@ -1019,14 +1031,14 @@ function render() {
 }
 
 function laengenZeile(bezeichnung, wert, max, farbe) {
-  const prozent = Math.max(4, Math.min(100, (wert / max) * 100));
+  const prozent = wert < 0 ? 0 : Math.max(4, Math.min(100, (wert / max) * 100)); // im Minus: Balken leer
   return `
     <div class="flex items-center gap-2">
       <span class="text-xs text-[#6b4a30] w-16 shrink-0">${bezeichnung}</span>
       <div class="h-2.5 rounded-full bg-[#2b1d13]/10 overflow-hidden plank flex-1">
         <div class="h-full rounded-full transition-all duration-500" style="width:${prozent}%; background-color:${farbe};"></div>
       </div>
-      <span class="f-num text-xs w-16 text-right shrink-0">${m3(wert)}</span>
+      <span class="f-num text-xs w-16 text-right shrink-0 ${wert < 0 ? "text-[#a62f2f] font-semibold" : ""}">${m3(wert)}</span>
     </div>`;
 }
 
@@ -1036,12 +1048,12 @@ function holzartKarte(holzart, label, farbe, icon, feld) {
   const preis = state[feld] || 0;
   const maxLaenge = Math.max(...LAENGEN.map((l) => bestand[l] || 0), bestand.unsortiert || 0, 1);
   const zeilen = LAENGEN.map((l) => laengenZeile(`${l} cm`, bestand[l] || 0, maxLaenge, farbe)).join("");
-  const unsortiertZeile = bestand.unsortiert > 0 ? laengenZeile("Unsortiert", bestand.unsortiert, maxLaenge, "#8a6a3f") : "";
+  const unsortiertZeile = bestand.unsortiert ? laengenZeile("Unsortiert", bestand.unsortiert, maxLaenge, "#8a6a3f") : "";
   return `
     <div class="bg-[#f3ead3] rounded-lg p-4 border border-[#2b1d13]/10">
       <div class="flex items-center justify-between mb-3">
         <div class="flex items-center gap-2 text-sm text-[#4a3626]"><span>${icon}</span>${label}</div>
-        <span class="f-num text-base font-semibold">${m3(gesamt)}</span>
+        <span class="f-num text-base font-semibold ${minusRot(gesamt)}">${m3(gesamt)}</span>
       </div>
       <div class="space-y-2">${zeilen}${unsortiertZeile}</div>
       <div class="flex items-center justify-between mt-3 pt-2 border-t border-[#2b1d13]/10">
@@ -1061,7 +1073,7 @@ function renderBestand() {
       <section class="bg-[#f3ead3] rounded-lg p-4 border border-[#2b1d13]/10">
         <h2 class="f-head text-sm text-[#6b4a30] mb-3">Zum Verkauf bereit</h2>
         <div class="flex items-baseline gap-2">
-          <span class="f-num text-4xl font-bold">${m3(gesamt)}</span>
+          <span class="f-num text-4xl font-bold ${minusRot(gesamt)}">${m3(gesamt)}</span>
           <span class="text-xs text-[#6b4a30]">Schnittholz gesamt</span>
         </div>
         ${gesamtWert > 0 ? `<p class="text-xs text-[#6b4a30] mt-1">Gesamtwert zum aktuellen Preis: ${eur(gesamtWert)}</p>` : ""}
@@ -1246,22 +1258,43 @@ function renderDialog() {
     dialog.modus = dialog.modus || "einlagern";
     dialog.ziel = dialog.ziel || "hart";
     dialog.laenge = dialog.laenge || "25";
+    const zuschneiden = dialog.modus === "zuschneiden";
+    if (zuschneiden) zuschneidenNormalisieren();
     titel = "Holz einlagern";
-    const modusBtn = (m, txt) => `<button onclick="setEinlagernModus('${m}')" class="py-2.5 rounded-lg text-sm border-2 ${dialog.modus === m ? "border-[#c96f3e] bg-[#c96f3e]/10 font-medium" : "border-[#2b1d13]/15 text-[#6b4a30]"}">${txt}</button>`;
-    const holzartBtn = (id, txt) => `<button onclick="setEinlagernZiel('${id}')" class="py-2.5 rounded-lg text-sm border-2 ${dialog.ziel === id ? "border-[#c96f3e] bg-[#c96f3e]/10 font-medium" : "border-[#2b1d13]/15 text-[#6b4a30]"}">${txt}</button>`;
-    const laengeBtn = (l) => `<button onclick="setEinlagernLaenge('${l}')" class="py-2 rounded-lg text-xs border-2 ${dialog.laenge === l ? "border-[#c96f3e] bg-[#c96f3e]/10 font-medium" : "border-[#2b1d13]/15 text-[#6b4a30]"}">${l} cm</button>`;
+    const waehlen = "border-[#c96f3e] bg-[#c96f3e]/10 font-medium", normal = "border-[#2b1d13]/15 text-[#6b4a30]";
+    const modusBtn = (m, txt) => `<button onclick="setEinlagernModus('${m}')" class="py-2.5 rounded-lg text-sm border-2 ${dialog.modus === m ? waehlen : normal}" style="font-size:13px">${txt}</button>`;
+    const holzartBtn = (id, txt) => `<button onclick="setEinlagernZiel('${id}')" class="py-2.5 rounded-lg text-sm border-2 ${dialog.ziel === id ? waehlen : normal}">${txt}</button>`;
+    const laengeBtn = (l) => `<button onclick="setEinlagernLaenge('${l}')" class="py-2 rounded-lg text-xs border-2 ${dialog.laenge === l ? waehlen : normal}">${l} cm</button>`;
+    // Zuschneiden: "Von"-Länge (die kürzeste kann nicht weiter gekürzt werden) und "Nach"-Länge (nur kürzere)
+    const vonBtn = (l) => l === LAENGEN[0]
+      ? `<button type="button" disabled class="py-2 rounded-lg text-xs border-2 ${normal} disabled:opacity-40">${l} cm</button>`
+      : `<button onclick="setZuschneidenVon('${l}')" class="py-2 rounded-lg text-xs border-2 ${dialog.vonLaenge === l ? waehlen : normal}">${l} cm</button>`;
+    const nachBtn = (l) => LAENGEN.indexOf(l) >= LAENGEN.indexOf(dialog.vonLaenge)
+      ? `<button type="button" disabled class="py-2 rounded-lg text-xs border-2 ${normal} disabled:opacity-40">${l} cm</button>`
+      : `<button onclick="setZuschneidenNach('${l}')" class="py-2 rounded-lg text-xs border-2 ${dialog.nachLaenge === l ? waehlen : normal}">${l} cm</button>`;
+    const bestandVon = zuschneiden ? (state.bestand[dialog.ziel][dialog.vonLaenge] || 0) : 0;
+    const bestandNach = zuschneiden ? (state.bestand[dialog.ziel][dialog.nachLaenge] || 0) : 0;
     const aktuell = state.bestand[dialog.ziel][dialog.laenge] || 0;
+    const info = zuschneiden
+      ? `Bestand ${dialog.vonLaenge} cm: <span class="${minusRot(bestandVon)}">${m3(bestandVon)}</span> · ${dialog.nachLaenge} cm: <span class="${minusRot(bestandNach)}">${m3(bestandNach)}</span><br>Die Menge wird bei ${dialog.vonLaenge} cm abgezogen und bei ${dialog.nachLaenge} cm eingelagert.`
+      : `Aktueller Bestand: <span class="${minusRot(aktuell)}">${m3(aktuell)}</span>`;
+    const laengenBereich = zuschneiden
+      ? `<label class="text-sm text-[#4a3626] block mb-2">Von Länge</label>
+      <div class="grid grid-cols-4 gap-2 mb-3">${LAENGEN.map(vonBtn).join("")}</div>
+      <label class="text-sm text-[#4a3626] block mb-2">Auf Länge kürzen</label>
+      <div class="grid grid-cols-4 gap-2 mb-4">${LAENGEN.map(nachBtn).join("")}</div>`
+      : `<label class="text-sm text-[#4a3626] block mb-2">Länge</label>
+      <div class="grid grid-cols-4 gap-2 mb-4">${LAENGEN.map(laengeBtn).join("")}</div>`;
     body = `
       <label class="text-sm text-[#4a3626] block mb-2">Was möchtest du tun?</label>
-      <div class="grid grid-cols-2 gap-2 mb-3">${modusBtn("einlagern", "+ Einlagern")}${modusBtn("abziehen", "− Abziehen")}</div>
+      <div class="grid gap-2 mb-3" style="grid-template-columns:repeat(3,minmax(0,1fr))">${modusBtn("einlagern", "+ Einlagern")}${modusBtn("abziehen", "− Abziehen")}${modusBtn("zuschneiden", "Zuschneiden")}</div>
       <label class="text-sm text-[#4a3626] block mb-1">Menge (m³)</label>
       <input id="eingabe-menge" inputmode="decimal" placeholder="0,00" value="${dialog.mengeEingabe || ""}" oninput="dialog.mengeEingabe=this.value" class="f-num w-full text-2xl border border-[#2b1d13]/20 rounded-lg px-3 py-2 mb-1 bg-[#e8ddc3] focus:outline-none focus:ring-2 focus:ring-[#c96f3e]" />
-      <p class="text-xs text-[#6b4a30] mb-3">Aktueller Bestand: ${m3(aktuell)}</p>
+      <p class="text-xs text-[#6b4a30] mb-3">${info}</p>
       <label class="text-sm text-[#4a3626] block mb-2">Holzart</label>
       <div class="grid grid-cols-2 gap-2 mb-3">${holzartBtn("hart", "Hartholz")}${holzartBtn("weich", "Weichholz")}</div>
-      <label class="text-sm text-[#4a3626] block mb-2">Länge</label>
-      <div class="grid grid-cols-4 gap-2 mb-4">${LAENGEN.map(laengeBtn).join("")}</div>
-      <button onclick="bestaetigeEinlagern()" class="w-full bg-[#c96f3e] text-[#2b1d13] rounded-lg py-3 text-sm font-medium">${dialog.modus === "abziehen" ? "Abziehen" : "Einlagern"}</button>`;
+      ${laengenBereich}
+      <button onclick="bestaetigeEinlagern()" class="w-full bg-[#c96f3e] text-[#2b1d13] rounded-lg py-3 text-sm font-medium">${zuschneiden ? "Zuschneiden" : dialog.modus === "abziehen" ? "Abziehen" : "Einlagern"}</button>`;
   }
 
   if (dialog.type === "kalenderFertig") {
@@ -1400,10 +1433,13 @@ function renderDialog() {
     const preisAktuell = holzart === "hart" ? state.preisHart : state.preisWeich;
     const preisVoreinstellung = dialog.preisEingabe !== undefined ? dialog.preisEingabe : (preisAktuell > 0 ? String(preisAktuell).replace(".", ",") : "");
     titel = dialog.bearbeitenId ? "Lieferung bearbeiten" : "Neue Lieferung";
-    const holzartBtn = (id, txt) => `<button onclick="setLieferungHolzart('${id}')" class="py-2 rounded-lg text-xs border-2 ${holzart === id ? "border-[#c96f3e] bg-[#c96f3e]/10 font-medium" : "border-[#2b1d13]/15 text-[#6b4a30]"}">${txt} · ${m3(gesamtMenge(state.bestand[id]))}</button>`;
+    const holzartBtn = (id, txt) => {
+      const summe = gesamtMenge(state.bestand[id]);
+      return `<button onclick="setLieferungHolzart('${id}')" class="py-2 rounded-lg text-xs border-2 ${holzart === id ? "border-[#c96f3e] bg-[#c96f3e]/10 font-medium" : "border-[#2b1d13]/15 text-[#6b4a30]"}">${txt} · <span class="${minusRot(summe)}">${m3(summe)}</span></button>`;
+    };
     const laengeBtn = (l) => {
       const verfuegbar = state.bestand[holzart][l] || 0;
-      return `<button onclick="setLieferungLaenge('${l}')" class="py-2 rounded-lg text-xs border-2 ${laenge === l ? "border-[#c96f3e] bg-[#c96f3e]/10 font-medium" : "border-[#2b1d13]/15 text-[#6b4a30]"}">${l} cm<br><span class="f-num">${m3(verfuegbar)}</span></button>`;
+      return `<button onclick="setLieferungLaenge('${l}')" class="py-2 rounded-lg text-xs border-2 ${laenge === l ? "border-[#c96f3e] bg-[#c96f3e]/10 font-medium" : "border-[#2b1d13]/15 text-[#6b4a30]"}">${l} cm<br><span class="f-num ${minusRot(verfuegbar)}">${m3(verfuegbar)}</span></button>`;
     };
     const unsortiertVerfuegbar = state.bestand[holzart].unsortiert || 0;
     body = `
@@ -1420,7 +1456,7 @@ function renderDialog() {
         <div>
           <label class="text-xs text-[#6b4a30] block mb-2">Länge</label>
           <div class="grid grid-cols-4 gap-2">${LAENGEN.map(laengeBtn).join("")}</div>
-          ${unsortiertVerfuegbar > 0 ? `<button onclick="setLieferungLaenge('unsortiert')" class="w-full mt-2 py-2 rounded-lg text-xs border-2 ${laenge === "unsortiert" ? "border-[#c96f3e] bg-[#c96f3e]/10 font-medium" : "border-[#2b1d13]/15 text-[#6b4a30]"}">Unsortiert (alter Bestand) · ${m3(unsortiertVerfuegbar)}</button>` : ""}
+          ${unsortiertVerfuegbar !== 0 || laenge === "unsortiert" ? `<button onclick="setLieferungLaenge('unsortiert')" class="w-full mt-2 py-2 rounded-lg text-xs border-2 ${laenge === "unsortiert" ? "border-[#c96f3e] bg-[#c96f3e]/10 font-medium" : "border-[#2b1d13]/15 text-[#6b4a30]"}">Unsortiert (alter Bestand) · <span class="${minusRot(unsortiertVerfuegbar)}">${m3(unsortiertVerfuegbar)}</span></button>` : ""}
         </div>
         <div class="grid grid-cols-2 gap-3">
           <div><label class="text-xs text-[#6b4a30] block mb-1">Menge (m³)</label><input id="l-menge" inputmode="decimal" placeholder="0,00" value="${dialog.mengeEingabe || ""}" onfocus="dialog.fokusId=this.id" oninput="dialog.mengeEingabe=this.value; aktualisiereLieferungPreisvorschau();" class="f-num w-full border border-[#2b1d13]/20 rounded-lg px-3 py-2 bg-[#e8ddc3] focus:outline-none focus:ring-2 focus:ring-[#c96f3e]" /></div>
@@ -1443,7 +1479,6 @@ function renderDialog() {
           <p class="text-xs text-[#6b4a30] mt-1">Ohne genaue Uhrzeit wird der Termin im Kalender ganztägig eingetragen.</p>
         </div>
         <div><label class="text-xs text-[#6b4a30] block mb-1">Notiz (optional)</label><textarea id="l-notiz" rows="2" placeholder="z.B. Zufahrt, Ablageort, Absprache …" onfocus="dialog.fokusId=this.id" oninput="dialog.notizEingabe=this.value" class="w-full border border-[#2b1d13]/20 rounded-lg px-3 py-2 bg-[#e8ddc3] focus:outline-none focus:ring-2 focus:ring-[#c96f3e] resize-none">${esc(dialog.notizEingabe || "")}</textarea></div>
-        ${dialog.fehler ? `<p class="text-xs text-[#a62f2f]">${esc(dialog.fehler)}</p>` : ""}
         <div id="lieferung-preisvorschau">${baueLieferungPreisvorschau()}</div>
       </div>
       <button onclick="bestaetigeLieferung()" class="w-full mt-4 bg-[#c96f3e] text-[#2b1d13] rounded-lg py-3 text-sm font-medium">${dialog.bearbeitenId ? "✓ Änderungen speichern" : "✓ Lieferung eintragen &amp; Bestand abziehen"}</button>`;
@@ -1504,6 +1539,14 @@ function setEinlagernModus(m) {
   dialog.modus = m;
   render();
 }
+function setZuschneidenVon(l) {
+  dialog.vonLaenge = l;
+  render(); // die Ziel-Länge wird beim Zeichnen bei Bedarf angepasst
+}
+function setZuschneidenNach(l) {
+  dialog.nachLaenge = l;
+  render();
+}
 function setJahresuebersichtJahr(j) {
   dialog.jahr = j;
   render();
@@ -1562,7 +1605,9 @@ function aktualisiereLieferungPreisvorschau() {
 function bestaetigeEinlagern() {
   const v = parseFloat(document.getElementById("eingabe-menge").value.replace(",", "."));
   if (!Number.isFinite(v) || v <= 0) return;
-  if (dialog.modus === "abziehen") {
+  if (dialog.modus === "zuschneiden") {
+    holzZuschneiden(v, dialog.ziel || "hart", dialog.vonLaenge, dialog.nachLaenge);
+  } else if (dialog.modus === "abziehen") {
     holzAbziehen(v, dialog.ziel || "hart", dialog.laenge || "25");
   } else {
     holzEinlagern(v, dialog.ziel || "hart", dialog.laenge || "25");
