@@ -300,9 +300,16 @@ function leeresLaengenSet() {
   o.unsortiert = 0;
   return o;
 }
+// Saisons: Die bisherige Saison (BASIS_SAISON) behält ihren Bestand wie immer in state.bestand (so bleibt alles
+// kompatibel). Weitere Saisons liegen in state.saisonen, jede mit eigenem Bestand (startet bei 0). Eine Lieferung
+// merkt sich in l.saison, von welcher Saison sie abzieht (fehlt das Feld -> BASIS_SAISON).
+const BASIS_SAISON = "s1";
+const BASIS_SAISON_NAME = "2026";
 function leererZustand() {
   return {
     bestand: { hart: leeresLaengenSet(), weich: leeresLaengenSet() },
+    saisonName: "",
+    saisonen: [],
     preisHart: 0,
     preisWeich: 0,
     kunden: [],
@@ -333,6 +340,17 @@ function migriere(data) {
   }
   delete out.hart;
   delete out.weich;
+  out.saisonName = typeof data.saisonName === "string" ? data.saisonName.trim() : "";
+  out.saisonen = (Array.isArray(data.saisonen) ? data.saisonen : [])
+    .filter((s) => s && typeof s.id === "string" && s.id && s.id !== BASIS_SAISON)
+    .map((s) => ({
+      id: s.id,
+      name: (typeof s.name === "string" && s.name.trim()) || "Saison",
+      bestand: {
+        hart: { ...z.bestand.hart, ...(s.bestand && s.bestand.hart) },
+        weich: { ...z.bestand.weich, ...(s.bestand && s.bestand.weich) },
+      },
+    }));
   out.lieferungen = (out.lieferungen || []).map((l) => ({
     ...l,
     status: l.status || "ausgeliefert",
@@ -345,6 +363,8 @@ function migriere(data) {
 let state = leererZustand();
 let tab = "bestand";
 let dialog = null; // { type, ... }
+// Welche Saison dieses Gerät gerade anzeigt (nur lokal gemerkt, jedes Handy wählt für sich)
+let aktiveSaison = (() => { try { return localStorage.getItem("holzstand_saison") || BASIS_SAISON; } catch (e) { return BASIS_SAISON; } })();
 let filterLieferungen = "anstehend";
 let lieferungenSuche = "";
 let lieferungenSucheFokus = false;
@@ -820,9 +840,96 @@ function sicherungHerunterladen(id) {
   URL.revokeObjectURL(url);
 }
 
+/* ======================= Saisons ======================= */
+function saisonListe() {
+  return [
+    { id: BASIS_SAISON, name: state.saisonName || BASIS_SAISON_NAME },
+    ...(state.saisonen || []).map((s) => ({ id: s.id, name: s.name })),
+  ];
+}
+function saisonGibtEs(id) { return saisonListe().some((s) => s.id === id); }
+function saisonNameVon(id) {
+  const s = saisonListe().find((x) => x.id === id);
+  return s ? s.name : saisonListe()[0].name;
+}
+function mehrereSaisons() { return saisonListe().length > 1; }
+function aktiveSaisonId() { return saisonGibtEs(aktiveSaison) ? aktiveSaison : BASIS_SAISON; }
+// Der Bestand (hart/weich je Länge) einer Saison; eine unbekannte Saison zählt als Basis-Saison.
+function saisonBestand(id) {
+  if (id && id !== BASIS_SAISON) {
+    const s = (state.saisonen || []).find((x) => x.id === id);
+    if (s) return s.bestand;
+  }
+  return state.bestand;
+}
+function bestandAktiv() { return saisonBestand(aktiveSaisonId()); }
+function lieferungSaison(l) { return l.saison && saisonGibtEs(l.saison) ? l.saison : BASIS_SAISON; }
+function aktiveSaisonMerken(id) {
+  aktiveSaison = id;
+  try { localStorage.setItem("holzstand_saison", id); } catch (e) {}
+}
+function setSaison(id) {
+  if (!saisonGibtEs(id)) return;
+  aktiveSaisonMerken(id);
+  dialog = null;
+  render();
+}
+// Vorschlag für den Namen der nächsten Saison: höchste Jahreszahl der vorhandenen Namen + 1
+// ("2026" -> "2027", "2026/27" -> "2027/28", "Saison 2026" -> "Saison 2027").
+function saisonVorschlag() {
+  let best = null;
+  saisonListe().forEach((s) => {
+    const m = /(\d{4})(?:(\s*\/\s*)(\d{4}|\d{2}))?/.exec(s.name);
+    if (m && (!best || parseInt(m[1], 10) > best.jahr)) best = { name: s.name, m, jahr: parseInt(m[1], 10) };
+  });
+  if (!best) return "";
+  const jahr = best.jahr + 1;
+  let neu = String(jahr);
+  if (best.m[3]) neu += best.m[2] + (best.m[3].length === 4 ? String(jahr + 1) : String((jahr + 1) % 100).padStart(2, "0"));
+  return best.name.replace(best.m[0], neu);
+}
+// Löschen geht nur bei einer komplett leeren Saison (kein Bestand, keine Lieferung) - die erste Saison nie.
+function saisonLoeschbar(id) {
+  if (id === BASIS_SAISON) return false;
+  const s = (state.saisonen || []).find((x) => x.id === id);
+  if (!s) return false;
+  if (state.lieferungen.some((l) => l.saison === id)) return false;
+  return ["hart", "weich"].every((h) => Object.values(s.bestand[h]).every((v) => Math.abs(v || 0) < 0.005));
+}
+function saisonAnlegen(name) {
+  const id = "s" + uid();
+  if (!state.saisonName) state.saisonName = BASIS_SAISON_NAME; // Name der bisherigen Saison fest hinterlegen
+  state.saisonen = [...(state.saisonen || []), { id, name, bestand: leererZustand().bestand }];
+  aktiveSaisonMerken(id); // gleich in die neue Saison wechseln: dort steht alles auf 0
+  dialog = null;
+  render();
+  speichern();
+}
+function saisonUmbenennen(id, name) {
+  if (id === BASIS_SAISON) {
+    state.saisonName = name;
+  } else {
+    const s = (state.saisonen || []).find((x) => x.id === id);
+    if (!s) return;
+    s.name = name;
+  }
+  dialog = null;
+  render();
+  speichern();
+}
+function saisonLoeschen(id) {
+  if (!saisonLoeschbar(id)) return;
+  state.saisonen = state.saisonen.filter((s) => s.id !== id);
+  if (aktiveSaison === id) aktiveSaisonMerken(BASIS_SAISON);
+  dialog = null;
+  render();
+  speichern();
+}
+
 /* ======================= Aktionen ======================= */
 function holzEinlagern(menge, holzart, laenge) {
-  state.bestand[holzart][laenge] = round2((state.bestand[holzart][laenge] || 0) + menge);
+  const b = bestandAktiv()[holzart];
+  b[laenge] = round2((b[laenge] || 0) + menge);
   dialog = null;
   render();
   speichern();
@@ -832,7 +939,7 @@ function holzEinlagern(menge, holzart, laenge) {
 function holzZuschneiden(menge, holzart, von, nach) {
   const vonIdx = LAENGEN.indexOf(von), nachIdx = LAENGEN.indexOf(nach);
   if (vonIdx < 0 || nachIdx < 0 || nachIdx >= vonIdx) return; // nur von lang nach kurz
-  const b = state.bestand[holzart];
+  const b = bestandAktiv()[holzart];
   b[von] = round2((b[von] || 0) - menge);
   b[nach] = round2((b[nach] || 0) + menge);
   dialog = null;
@@ -849,8 +956,8 @@ function zuschneidenNormalisieren() {
   if (nach < 0 || nach >= von) dialog.nachLaenge = LAENGEN[von - 1];
 }
 function holzAbziehen(menge, holzart, laenge) {
-  const aktuell = state.bestand[holzart][laenge] || 0;
-  state.bestand[holzart][laenge] = round2(aktuell - menge); // darf auch ins Minus gehen
+  const b = bestandAktiv()[holzart];
+  b[laenge] = round2((b[laenge] || 0) - menge); // darf auch ins Minus gehen
   dialog = null;
   render();
   speichern();
@@ -867,8 +974,11 @@ function kundeLoeschen(id) {
   render();
   speichern();
 }
-async function lieferungHinzufuegen(kundeId, holzart, laenge, menge, preisProM3, lieferpreis, datum, notiz, uhrzeit, ganztaegig) {
-  const bestand = state.bestand[holzart][laenge] || 0; // auch bei zu wenig Bestand erlaubt: der Bestand geht dann ins Minus
+async function lieferungHinzufuegen(kundeId, holzart, laenge, menge, preisProM3, lieferpreis, datum, notiz, uhrzeit, ganztaegig, saison) {
+  // Die Lieferung zieht nur vom Bestand ihrer Saison ab (Bestellungen fürs nächste Jahr lassen den jetzigen Bestand in Ruhe).
+  const saisonId = saison && saisonGibtEs(saison) ? saison : aktiveSaisonId();
+  const lager = saisonBestand(saisonId)[holzart];
+  const bestand = lager[laenge] || 0; // auch bei zu wenig Bestand erlaubt: der Bestand geht dann ins Minus
   const kunde = state.kunden.find((k) => k.id === kundeId);
   const holzpreis = round2(menge * preisProM3);
   const neueLieferung = {
@@ -876,8 +986,9 @@ async function lieferungHinzufuegen(kundeId, holzart, laenge, menge, preisProM3,
     gesamtpreis: round2(holzpreis + (lieferpreis || 0)), datum, erstelltAm: new Date().toISOString(),
     status: "offen", ausgeliefertAm: null,
     notiz: notiz || "", uhrzeit: uhrzeit || "", ganztaegig: !!ganztaegig,
+    saison: saisonId,
   };
-  state.bestand[holzart][laenge] = round2(bestand - menge);
+  lager[laenge] = round2(bestand - menge);
   state.lieferungen.push(neueLieferung);
   dialog = null;
   render();
@@ -905,16 +1016,21 @@ function lieferungAlsOffenMarkieren(id) {
   render();
   speichern();
 }
-async function lieferungAktualisieren(id, kundeId, holzart, laenge, menge, preisProM3, lieferpreis, datum, notiz, uhrzeit, ganztaegig) {
+async function lieferungAktualisieren(id, kundeId, holzart, laenge, menge, preisProM3, lieferpreis, datum, notiz, uhrzeit, ganztaegig, saison) {
   const l = state.lieferungen.find((x) => x.id === id);
   if (!l) return;
 
-  // Alte Menge zurückbuchen, die neue abziehen (auch wenn der Bestand dadurch ins Minus geht)
-  const alteMenge = l.menge, alteHolzart = l.holzart, alteLaenge = l.laenge;
-  state.bestand[alteHolzart][alteLaenge] = round2((state.bestand[alteHolzart][alteLaenge] || 0) + alteMenge);
+  // Alte Menge in ihre bisherige Saison zurückbuchen, die neue von der gewählten Saison abziehen
+  // (auch wenn der Bestand dadurch ins Minus geht)
+  const alteMenge = l.menge, alteHolzart = l.holzart, alteLaenge = l.laenge || "unsortiert";
+  const alteSaison = lieferungSaison(l);
+  const neueSaison = saison && saisonGibtEs(saison) ? saison : alteSaison;
+  const altLager = saisonBestand(alteSaison)[alteHolzart];
+  altLager[alteLaenge] = round2((altLager[alteLaenge] || 0) + alteMenge);
 
-  const verfuegbar = state.bestand[holzart][laenge] || 0;
-  state.bestand[holzart][laenge] = round2(verfuegbar - menge);
+  const neuLager = saisonBestand(neueSaison)[holzart];
+  neuLager[laenge] = round2((neuLager[laenge] || 0) - menge);
+  l.saison = neueSaison;
 
   const holzpreis = round2(menge * preisProM3);
   l.kundeId = kundeId;
@@ -948,9 +1064,10 @@ async function lieferungLoeschen(id) {
     : "Diese Lieferung ist bereits als ausgeliefert markiert und zählt zur Jahresstatistik. Wirklich endgültig löschen? Der Bestand wird dabei NICHT wieder aufgefüllt.";
   if (!confirm(hinweis)) return;
   if (istOffen) {
-    // Noch nicht ausgeliefert -> Bestand war nur reserviert, wandert zurück ins Lager
+    // Noch nicht ausgeliefert -> Bestand war nur reserviert, wandert zurück ins Lager (in das ihrer Saison)
     const laenge = l.laenge || "unsortiert";
-    state.bestand[l.holzart][laenge] = round2((state.bestand[l.holzart][laenge] || 0) + l.menge);
+    const lager = saisonBestand(lieferungSaison(l))[l.holzart];
+    lager[laenge] = round2((lager[laenge] || 0) + l.menge);
   }
   // Bereits ausgelieferte Verkäufe: Bestand bleibt unangetastet, nur der Datensatz wird entfernt
   state.lieferungen = state.lieferungen.filter((x) => x.id !== id);
@@ -1042,8 +1159,24 @@ function laengenZeile(bezeichnung, wert, max, farbe) {
     </div>`;
 }
 
+// Auswahl der Saison (oben auf der Seite "Bestand", bei mehreren Saisons auch bei "Lieferungen")
+function saisonLeiste(hinweis) {
+  const aktiv = aktiveSaisonId();
+  const chip = (s) => `<button onclick="setSaison('${s.id}')" class="text-xs px-3 py-1.5 rounded-full border ${s.id === aktiv ? "bg-[#c96f3e] border-[#c96f3e] font-medium" : "border-[#2b1d13]/20 text-[#6b4a30]"}">${esc(s.name)}</button>`;
+  return `
+    <div>
+      <div class="flex gap-2 flex-wrap items-center">
+        <span class="f-head text-xs text-[#6b4a30]">Saison</span>
+        ${saisonListe().map(chip).join("")}
+        <button onclick="openDialog({type:'saison', neu:true})" class="text-xs px-3 py-1.5 rounded-full border border-dashed border-[#2b1d13]/20 text-[#6b4a30]">+ Neue Saison</button>
+        <button onclick="openDialog({type:'saison', saisonId:'${aktiv}'})" class="text-xs text-[#c96f3e] font-medium py-1.5">✎ Name</button>
+      </div>
+      ${hinweis && mehrereSaisons() ? `<p class="text-xs text-[#6b4a30] mt-2">${hinweis}</p>` : ""}
+    </div>`;
+}
+
 function holzartKarte(holzart, label, farbe, icon, feld) {
-  const bestand = state.bestand[holzart];
+  const bestand = bestandAktiv()[holzart];
   const gesamt = gesamtMenge(bestand);
   const preis = state[feld] || 0;
   const maxLaenge = Math.max(...LAENGEN.map((l) => bestand[l] || 0), bestand.unsortiert || 0, 1);
@@ -1064,14 +1197,17 @@ function holzartKarte(holzart, label, farbe, icon, feld) {
 }
 
 function renderBestand() {
-  const gesamtHart = gesamtMenge(state.bestand.hart);
-  const gesamtWeich = gesamtMenge(state.bestand.weich);
+  const bestand = bestandAktiv();
+  const gesamtHart = gesamtMenge(bestand.hart);
+  const gesamtWeich = gesamtMenge(bestand.weich);
   const gesamt = gesamtHart + gesamtWeich;
   const gesamtWert = gesamtHart * (state.preisHart || 0) + gesamtWeich * (state.preisWeich || 0);
+  const saisonText = mehrereSaisons() ? ` · Saison ${esc(saisonNameVon(aktiveSaisonId()))}` : "";
   return `
     <div class="space-y-5 mt-2">
+      ${saisonLeiste("Einlagern, Abziehen und neue Lieferungen gelten für die Saison, die oben ausgewählt ist.")}
       <section class="bg-[#f3ead3] rounded-lg p-4 border border-[#2b1d13]/10">
-        <h2 class="f-head text-sm text-[#6b4a30] mb-3">Zum Verkauf bereit</h2>
+        <h2 class="f-head text-sm text-[#6b4a30] mb-3">Zum Verkauf bereit${saisonText}</h2>
         <div class="flex items-baseline gap-2">
           <span class="f-num text-4xl font-bold ${minusRot(gesamt)}">${m3(gesamt)}</span>
           <span class="text-xs text-[#6b4a30]">Schnittholz gesamt</span>
@@ -1135,7 +1271,9 @@ function leererHinweis(text) {
 
 function renderLieferungen() {
   const heuteStr = heute();
-  let gefiltert = state.lieferungen.slice();
+  // Es werden nur die Lieferungen der ausgewählten Saison gezeigt (ohne weitere Saisons sind das alle)
+  const saisonId = aktiveSaisonId();
+  let gefiltert = state.lieferungen.filter((l) => lieferungSaison(l) === saisonId);
   if (filterLieferungen === "anstehend") gefiltert = gefiltert.filter((l) => l.datum >= heuteStr && l.status !== "ausgeliefert");
   if (filterLieferungen === "offen") gefiltert = gefiltert.filter((l) => l.status !== "ausgeliefert");
   if (filterLieferungen === "ausgeliefert") gefiltert = gefiltert.filter((l) => l.status === "ausgeliefert");
@@ -1203,6 +1341,7 @@ function renderLieferungen() {
           <button onclick="openDialog({type:'lieferung'})" ${state.kunden.length === 0 ? "disabled" : ""} class="flex items-center gap-1 text-sm bg-[#2b1d13] text-[#e8ddc3] rounded-full px-3 py-1.5 disabled:opacity-40">+ Neu</button>
         </div>
       </div>
+      ${mehrereSaisons() ? saisonLeiste("Hier siehst du nur die Lieferungen der ausgewählten Saison.") : ""}
       <div class="flex gap-2 flex-wrap">
         ${[["anstehend", "Anstehend"], ["offen", "Offen"], ["ausgeliefert", "Ausgeliefert"], ["alle", "Alle"]].map(([id, label]) => `
           <button onclick="filterLieferungen='${id}'; render();" class="text-xs px-3 py-1.5 rounded-full border ${filterLieferungen === id ? "bg-[#c96f3e] border-[#c96f3e] font-medium" : "border-[#2b1d13]/20 text-[#6b4a30]"}">${label}</button>
@@ -1213,7 +1352,7 @@ function renderLieferungen() {
         class="w-full border border-[#2b1d13]/20 rounded-lg px-3 py-2 bg-[#f3ead3] focus:outline-none focus:ring-2 focus:ring-[#c96f3e]" />` : ""}
       ${state.kunden.length === 0 ? leererHinweis("Leg zuerst einen Kunden an, bevor du eine Lieferung einträgst.") : ""}
       ${state.kunden.length > 0 && anzahlVorSuche > 0 && gefiltert.length === 0 ? leererHinweis(`Kein Kunde gefunden für "${esc(lieferungenSuche.trim())}".`) : ""}
-      ${state.kunden.length > 0 && anzahlVorSuche === 0 ? leererHinweis("Keine Lieferungen in dieser Ansicht.") : ""}
+      ${state.kunden.length > 0 && anzahlVorSuche === 0 ? leererHinweis(`Keine Lieferungen in dieser Ansicht${mehrereSaisons() ? ` (Saison ${saisonNameVon(saisonId)})` : ""}.`) : ""}
       <div class="space-y-3">${karten}</div>
     </div>`;
 }
@@ -1260,7 +1399,8 @@ function renderDialog() {
     dialog.laenge = dialog.laenge || "25";
     const zuschneiden = dialog.modus === "zuschneiden";
     if (zuschneiden) zuschneidenNormalisieren();
-    titel = "Holz einlagern";
+    titel = "Holz einlagern" + (mehrereSaisons() ? ` · Saison ${saisonNameVon(aktiveSaisonId())}` : "");
+    const lager = bestandAktiv();
     const waehlen = "border-[#c96f3e] bg-[#c96f3e]/10 font-medium", normal = "border-[#2b1d13]/15 text-[#6b4a30]";
     const modusBtn = (m, txt) => `<button onclick="setEinlagernModus('${m}')" class="py-2.5 rounded-lg text-sm border-2 ${dialog.modus === m ? waehlen : normal}" style="font-size:13px">${txt}</button>`;
     const holzartBtn = (id, txt) => `<button onclick="setEinlagernZiel('${id}')" class="py-2.5 rounded-lg text-sm border-2 ${dialog.ziel === id ? waehlen : normal}">${txt}</button>`;
@@ -1272,9 +1412,9 @@ function renderDialog() {
     const nachBtn = (l) => LAENGEN.indexOf(l) >= LAENGEN.indexOf(dialog.vonLaenge)
       ? `<button type="button" disabled class="py-2 rounded-lg text-xs border-2 ${normal} disabled:opacity-40">${l} cm</button>`
       : `<button onclick="setZuschneidenNach('${l}')" class="py-2 rounded-lg text-xs border-2 ${dialog.nachLaenge === l ? waehlen : normal}">${l} cm</button>`;
-    const bestandVon = zuschneiden ? (state.bestand[dialog.ziel][dialog.vonLaenge] || 0) : 0;
-    const bestandNach = zuschneiden ? (state.bestand[dialog.ziel][dialog.nachLaenge] || 0) : 0;
-    const aktuell = state.bestand[dialog.ziel][dialog.laenge] || 0;
+    const bestandVon = zuschneiden ? (lager[dialog.ziel][dialog.vonLaenge] || 0) : 0;
+    const bestandNach = zuschneiden ? (lager[dialog.ziel][dialog.nachLaenge] || 0) : 0;
+    const aktuell = lager[dialog.ziel][dialog.laenge] || 0;
     const info = zuschneiden
       ? `Bestand ${dialog.vonLaenge} cm: <span class="${minusRot(bestandVon)}">${m3(bestandVon)}</span> · ${dialog.nachLaenge} cm: <span class="${minusRot(bestandNach)}">${m3(bestandNach)}</span><br>Die Menge wird bei ${dialog.vonLaenge} cm abgezogen und bei ${dialog.nachLaenge} cm eingelagert.`
       : `Aktueller Bestand: <span class="${minusRot(aktuell)}">${m3(aktuell)}</span>`;
@@ -1428,22 +1568,31 @@ function renderDialog() {
     dialog.laenge = dialog.laenge || "25";
     const kundenAlphabetisch = [...state.kunden].sort((a, b) => a.name.localeCompare(b.name, "de"));
     dialog.kundeId = dialog.kundeId || (kundenAlphabetisch[0] && kundenAlphabetisch[0].id) || "";
+    // Saison dieser Lieferung (neue Lieferung: die gerade ausgewählte) - nur von ihr wird der Bestand abgezogen
+    if (!dialog.saison || !saisonGibtEs(dialog.saison)) dialog.saison = aktiveSaisonId();
+    const lager = saisonBestand(dialog.saison);
     const holzart = dialog.holzart;
     const laenge = dialog.laenge;
     const preisAktuell = holzart === "hart" ? state.preisHart : state.preisWeich;
     const preisVoreinstellung = dialog.preisEingabe !== undefined ? dialog.preisEingabe : (preisAktuell > 0 ? String(preisAktuell).replace(".", ",") : "");
     titel = dialog.bearbeitenId ? "Lieferung bearbeiten" : "Neue Lieferung";
+    const saisonWahl = mehrereSaisons() ? `
+        <div>
+          <label class="text-xs text-[#6b4a30] block mb-2">Saison · von ihr wird der Bestand abgezogen</label>
+          <div class="flex gap-2 flex-wrap">${saisonListe().map((s) => `<button onclick="setLieferungSaison('${s.id}')" class="text-xs px-3 py-1.5 rounded-full border-2 ${dialog.saison === s.id ? "border-[#c96f3e] bg-[#c96f3e]/10 font-medium" : "border-[#2b1d13]/15 text-[#6b4a30]"}">${esc(s.name)}</button>`).join("")}</div>
+        </div>` : "";
     const holzartBtn = (id, txt) => {
-      const summe = gesamtMenge(state.bestand[id]);
+      const summe = gesamtMenge(lager[id]);
       return `<button onclick="setLieferungHolzart('${id}')" class="py-2 rounded-lg text-xs border-2 ${holzart === id ? "border-[#c96f3e] bg-[#c96f3e]/10 font-medium" : "border-[#2b1d13]/15 text-[#6b4a30]"}">${txt} · <span class="${minusRot(summe)}">${m3(summe)}</span></button>`;
     };
     const laengeBtn = (l) => {
-      const verfuegbar = state.bestand[holzart][l] || 0;
+      const verfuegbar = lager[holzart][l] || 0;
       return `<button onclick="setLieferungLaenge('${l}')" class="py-2 rounded-lg text-xs border-2 ${laenge === l ? "border-[#c96f3e] bg-[#c96f3e]/10 font-medium" : "border-[#2b1d13]/15 text-[#6b4a30]"}">${l} cm<br><span class="f-num ${minusRot(verfuegbar)}">${m3(verfuegbar)}</span></button>`;
     };
-    const unsortiertVerfuegbar = state.bestand[holzart].unsortiert || 0;
+    const unsortiertVerfuegbar = lager[holzart].unsortiert || 0;
     body = `
       <div class="space-y-3">
+        ${saisonWahl}
         <div>
           <label class="text-xs text-[#6b4a30] block mb-1">Kunde</label>
           <input id="l-kunde-suche" type="text" placeholder="Kunde suchen…" value="${esc(dialog.kundeSuche || "")}" onfocus="dialog.fokusId=this.id" oninput="dialog.kundeSuche=this.value; aktualisiereLieferungKundenliste();" class="w-full border border-[#2b1d13]/20 rounded-lg px-3 py-2 bg-[#e8ddc3] focus:outline-none focus:ring-2 focus:ring-[#c96f3e] mb-2" />
@@ -1482,6 +1631,20 @@ function renderDialog() {
         <div id="lieferung-preisvorschau">${baueLieferungPreisvorschau()}</div>
       </div>
       <button onclick="bestaetigeLieferung()" class="w-full mt-4 bg-[#c96f3e] text-[#2b1d13] rounded-lg py-3 text-sm font-medium">${dialog.bearbeitenId ? "✓ Änderungen speichern" : "✓ Lieferung eintragen &amp; Bestand abziehen"}</button>`;
+  }
+
+  if (dialog.type === "saison") {
+    const neu = !!dialog.neu;
+    const saison = neu ? null : saisonListe().find((x) => x.id === dialog.saisonId);
+    if (!neu && !saison) { dialog = null; return ""; }
+    titel = neu ? "Neue Saison" : "Saison umbenennen";
+    const vorgabe = neu ? saisonVorschlag() : saison.name;
+    body = `
+      ${neu ? `<p class="text-xs text-[#6b4a30] mb-3">Die neue Saison startet bei allen Längen mit Bestand 0. Der Bestand der anderen Saisons bleibt unverändert. Lieferungen, die du in der neuen Saison einträgst, ziehen nur von ihrem Bestand ab.</p>` : ""}
+      <label class="text-xs text-[#6b4a30] block mb-1">Name der Saison</label>
+      <input id="s-name" type="text" maxlength="24" placeholder="z. B. 2027" value="${esc(vorgabe)}" class="w-full border border-[#2b1d13]/20 rounded-lg px-3 py-2 mb-4 bg-[#e8ddc3] focus:outline-none focus:ring-2 focus:ring-[#c96f3e]" />
+      <button onclick="bestaetigeSaison()" class="w-full bg-[#c96f3e] text-[#2b1d13] rounded-lg py-3 text-sm font-medium">${neu ? "Saison anlegen" : "Speichern"}</button>
+      ${!neu && saisonLoeschbar(saison.id) ? `<button onclick="saisonLoeschenBestaetigen('${saison.id}')" class="flex items-center gap-2 text-sm text-[#a62f2f] mt-4">🗑 Diese leere Saison löschen</button>` : ""}`;
   }
 
   return `
@@ -1560,6 +1723,21 @@ function setLieferungHolzart(h) {
 function setLieferungLaenge(l) {
   dialog.laenge = l;
   render();
+}
+function setLieferungSaison(id) {
+  dialog.saison = id;
+  render();
+}
+function bestaetigeSaison() {
+  const name = document.getElementById("s-name").value.trim().replace(/\s+/g, " ");
+  if (!name) { alert("Bitte gib der Saison einen Namen."); return; }
+  const doppelt = saisonListe().some((s) => s.name.toLowerCase() === name.toLowerCase() && (dialog.neu || s.id !== dialog.saisonId));
+  if (doppelt) { alert(`Eine Saison "${name}" gibt es schon.`); return; }
+  if (dialog.neu) saisonAnlegen(name);
+  else saisonUmbenennen(dialog.saisonId, name);
+}
+function saisonLoeschenBestaetigen(id) {
+  if (confirm(`Saison "${saisonNameVon(id)}" wirklich löschen? Sie ist leer (kein Bestand, keine Lieferung).`)) saisonLoeschen(id);
 }
 
 function baueLieferungKundenliste() {
@@ -1646,10 +1824,11 @@ function bestaetigeLieferung() {
   const ganztaegig = document.getElementById("l-ganztaegig").checked;
   const uhrzeit = ganztaegig ? "" : document.getElementById("l-uhrzeit").value;
   if (!kundeId || !Number.isFinite(menge) || menge <= 0 || !Number.isFinite(preis) || preis <= 0 || !Number.isFinite(lieferpreis) || lieferpreis < 0 || !datum) return;
+  const saison = dialog.saison || aktiveSaisonId();
   if (dialog.bearbeitenId) {
-    lieferungAktualisieren(dialog.bearbeitenId, kundeId, holzart, laenge, menge, preis, lieferpreis, datum, notiz, uhrzeit, ganztaegig);
+    lieferungAktualisieren(dialog.bearbeitenId, kundeId, holzart, laenge, menge, preis, lieferpreis, datum, notiz, uhrzeit, ganztaegig, saison);
   } else {
-    lieferungHinzufuegen(kundeId, holzart, laenge, menge, preis, lieferpreis, datum, notiz, uhrzeit, ganztaegig);
+    lieferungHinzufuegen(kundeId, holzart, laenge, menge, preis, lieferpreis, datum, notiz, uhrzeit, ganztaegig, saison);
   }
 }
 
@@ -1659,6 +1838,7 @@ function lieferungBearbeiten(id) {
   openDialog({
     type: "lieferung",
     bearbeitenId: id,
+    saison: lieferungSaison(l),
     kundeId: l.kundeId,
     holzart: l.holzart,
     laenge: l.laenge,
